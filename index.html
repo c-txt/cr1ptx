@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Expiring password-protected text</title>
+  <style>
+    body {
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font: 16px system-ui, sans-serif;
+    }
+
+    textarea, input, button {
+      box-sizing: border-box;
+      width: 100%;
+      margin: .4rem 0 1rem;
+    }
+
+    textarea { min-height: 9rem; }
+    input, button { padding: .65rem; }
+    [hidden] { display: none !important; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>Expiring password-protected text</h1>
+
+  <section id="decryptedSection" hidden>
+    <h2>Decrypted text</h2>
+    <textarea id="decryptedText" readonly></textarea>
+  </section>
+
+  <section id="createSection">
+    <h2>Create an expiring protected URL</h2>
+    <p>The text is compressed and encrypted in your browser.</p>
+
+    <label for="plainText">Text to protect</label>
+    <textarea id="plainText"></textarea>
+
+    <label for="createPassword">Password</label>
+    <input id="createPassword" type="password" autocomplete="new-password">
+
+    <label for="expiryHours">Expire after — hours</label>
+    <input id="expiryHours" type="number" min="0" step="1" value="2">
+
+    <label for="expiryMinutes">Expire after — minutes</label>
+    <input id="expiryMinutes" type="number" min="0" max="59" step="1" value="15">
+
+    <button id="createButton">Create and copy protected URL</button>
+
+    <label for="urlOutput">Protected URL</label>
+    <textarea id="urlOutput" readonly></textarea>
+  </section>
+
+  <p id="status" role="status"></p>
+
+  <script>
+    "use strict";
+
+    const decryptedSection = document.querySelector("#decryptedSection");
+    const decryptedText = document.querySelector("#decryptedText");
+    const plainText = document.querySelector("#plainText");
+    const createPassword = document.querySelector("#createPassword");
+    const expiryHours = document.querySelector("#expiryHours");
+    const expiryMinutes = document.querySelector("#expiryMinutes");
+    const urlOutput = document.querySelector("#urlOutput");
+    const statusBox = document.querySelector("#status");
+    const createSection = document.querySelector("#createSection");
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    function base64url(bytes) {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+
+      return btoa(binary)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    }
+
+    function unbase64url(value) {
+      const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+      const binary = atob(padded);
+
+      return Uint8Array.from(binary, ch => ch.charCodeAt(0));
+    }
+
+    async function gzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new CompressionStream("gzip"));
+
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function gunzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new DecompressionStream("gzip"));
+
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function deriveKey(password, salt) {
+      const material = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(password),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+
+      return crypto.subtle.deriveKey(
+        {
+          name: "PBKDF2",
+          salt,
+          iterations: 600000,
+          hash: "SHA-256"
+        },
+        material,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    async function decryptPayload(password) {
+      const payload = unbase64url(location.hash.slice(1));
+
+      // Format: version byte, 16-byte salt, 12-byte IV, ciphertext.
+      if (payload.length < 30 || payload[0] !== 1) {
+        throw new Error("Unrecognized protected URL.");
+      }
+
+      const salt = payload.slice(1, 17);
+      const iv = payload.slice(17, 29);
+      const ciphertext = payload.slice(29);
+      const key = await deriveKey(password, salt);
+
+      const compressed = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv },
+          key,
+          ciphertext
+        )
+      );
+
+      const data = JSON.parse(decoder.decode(await gunzip(compressed)));
+
+      if (!Number.isFinite(data.expiresAt) || typeof data.text !== "string") {
+        throw new Error("Invalid protected data.");
+      }
+
+      if (Date.now() >= data.expiresAt) {
+        throw new Error("This link has expired.");
+      }
+
+      return data.text;
+    }
+
+    document.querySelector("#createButton").addEventListener("click", async () => {
+      try {
+        if (location.protocol !== "https:") {
+          throw new Error("Host this page over HTTPS before creating shareable URLs.");
+        }
+
+        if (!createPassword.value) {
+          throw new Error("Enter a password.");
+        }
+
+        const hours = Number(expiryHours.value);
+        const minutes = Number(expiryMinutes.value);
+
+        if (
+          !Number.isInteger(hours) ||
+          !Number.isInteger(minutes) ||
+          hours < 0 ||
+          minutes < 0 ||
+          minutes > 59
+        ) {
+          throw new Error("Enter whole hours and minutes from 0 to 59.");
+        }
+
+        const durationMs = (hours * 60 + minutes) * 60 * 1000;
+        if (durationMs <= 0) {
+          throw new Error("Choose an expiry duration greater than zero.");
+        }
+
+        const expiresAt = Date.now() + durationMs;
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const key = await deriveKey(createPassword.value, salt);
+
+        const data = JSON.stringify({
+          expiresAt,
+          text: plainText.value
+        });
+
+        const compressed = await gzip(encoder.encode(data));
+        const ciphertext = new Uint8Array(
+          await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv },
+            key,
+            compressed
+          )
+        );
+
+        const payload = new Uint8Array(29 + ciphertext.length);
+        payload[0] = 1;
+        payload.set(salt, 1);
+        payload.set(iv, 17);
+        payload.set(ciphertext, 29);
+
+        const url = new URL(location.href);
+        url.hash = base64url(payload);
+        urlOutput.value = url.href;
+
+        try {
+          await navigator.clipboard.writeText(url.href);
+          statusBox.textContent =
+            `Protected URL created and copied. It expires in ${hours} hour(s) and ${minutes} minute(s).`;
+        } catch {
+          statusBox.textContent =
+            `URL created, but clipboard access was denied. Copy it from the box above. Expiry: ${hours} hour(s), ${minutes} minute(s).`;
+        }
+      } catch (error) {
+        statusBox.textContent = error.message || "Could not create the URL.";
+      }
+    });
+
+    async function openEncryptedLink() {
+      if (!location.hash || location.hash.length < 2) return;
+
+      createSection.hidden = true;
+      statusBox.textContent = "";
+
+      const password = prompt("Enter the password to open this link:");
+      if (password === null) {
+        statusBox.textContent = "Opening cancelled.";
+        return;
+      }
+
+      try {
+        decryptedText.value = await decryptPayload(password);
+        decryptedSection.hidden = false;
+        createSection.hidden = false;
+        statusBox.textContent = "";
+      } catch (error) {
+        statusBox.textContent =
+          error.message === "This link has expired."
+            ? error.message
+            : "Could not open this link. Check the password and URL.";
+      }
+    }
+
+    openEncryptedLink();
+  </script>
+</body>
+</html>
